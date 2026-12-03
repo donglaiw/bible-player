@@ -18,7 +18,7 @@ class Element {
   play(){if(!this.src)return Promise.reject(Error('No audio source'));this.paused=false;this.events.play?.();return Promise.resolve();}
   click(){return this.onclick?.();}
 }
-async function player({factory=new IDBFactory(),config,progress,missing=[],mp3=false}={}){
+async function player({factory=new IDBFactory(),config,progress,missing=[],mp3=false,hash=''}={}){
   let today='2026-11-02';
   config ||= {version:1,title:'Test Bible',defaultTrack:'first',startDate:today,autoAdvanceTracks:true,tracks:[
     {id:'first',label:'First',type:'custom',advance:'completion',readings:[[{book:'John',chapter:1},{book:'John',chapter:2}],[{book:'John',chapter:3}]]},
@@ -32,14 +32,14 @@ async function player({factory=new IDBFactory(),config,progress,missing=[],mp3=f
   const recording=mp3 ? new Blob(Array(100).fill(frame),{type:'audio/mpeg'}) : new Blob(['audio']);
   for(let c=1;c<=5;c++)if(!missing.includes(c))await Library.put(db,'audio',{id:`John/${c}`,book:'John',chapter:c,name:`John ${c}.mp3`,size:recording.size,blob:recording});
   db.close();
-  const elements={},Plan={...OriginalPlan,dateKey:()=>today,calendarDay:(start,end=today)=>OriginalPlan.calendarDay(start,end)};
+  const elements={},location={hash},events={},Plan={...OriginalPlan,dateKey:()=>today,calendarDay:(start,end=today)=>OriginalPlan.calendarDay(start,end)};
   const context=vm.createContext({MP3,Plan,Library:{...Library,openDB:()=>Library.openDB(factory)},console,URL:{createObjectURL:()=>`blob:${Math.random()}`,revokeObjectURL(){}},Blob,
     document:{getElementById:id=>elements[id] ||= new Element(),createElement:()=>new Element(),addEventListener(){}},
-    window:{addEventListener(){}},navigator:{storage:{persisted:async()=>true,estimate:async()=>({usage:10,quota:1000})}},
+    window:{location,addEventListener:(name,fn)=>events[name]=fn},navigator:{storage:{persisted:async()=>true,estimate:async()=>({usage:10,quota:1000})}},
     confirm:()=>true,setTimeout,clearTimeout,fetch:()=>{throw Error('Unexpected network request');}});
   const run=code=>vm.runInContext(code,context);
   await run(fs.readFileSync(require.resolve('../web/app.js'),'utf8'));
-  return {run,elements,factory,setDay:value=>{today=value;},close:async()=>{await run('save()');run('db.close()');}};
+  return {run,elements,factory,setDay:value=>{today=value;},navigate:next=>{location.hash=next;return events.hashchange();},close:async()=>{await run('save()');run('db.close()');}};
 }
 (async()=>{
   let p=await player();
@@ -96,5 +96,47 @@ async function player({factory=new IDBFactory(),config,progress,missing=[],mp3=f
   assert.equal(joinedAudio.src,pausedSource,'A paused player does not restart on a media error');
   assert.equal(joinedAudio.paused,true);
   await p.close();
-  console.log('Player: offline resume after reopening, chapter/track transitions, repeat, date rollover, missing audio, joined MP3 playback, and error recovery passed.');
+  p=await player();
+  await p.navigate('#playlist');
+  let el=p.elements;
+  assert.equal(el.playlistBook.value,'Genesis');
+  el.playlistChapters.children[0].click();
+  el.newTestament.click();
+  assert.equal(el.playlistBook.value,'Matthew');
+  el.playlistBook.value='John'; el.playlistBook.onchange();
+  el.playlistChapters.children[2].click(); el.playlistChapters.children[0].click();
+  assert.equal(p.run('queue.map(c=>`${c.book} ${c.chapter}`).join(", ")'),'Genesis 1, John 3, John 1');
+  assert.equal(el.play.disabled,true,'A missing recording is flagged');
+  el.oldTestament.click(); el.playlistChapters.children[0].click();
+  assert.equal(el.play.disabled,false,'Tapping a selected chapter removes it');
+  await el.play.click();
+  el.repeat.value='chapter'; await el.repeat.onchange();
+  assert.equal(el.audio.loop,true);
+  await el.audio.emit('ended');
+  assert.equal(p.run('position().index'),0,'Repeat one stays on the current chapter');
+  el.repeat.value='reading'; await el.repeat.onchange();
+  await el.audio.emit('ended'); assert.equal(p.run('position().index'),1);
+  await el.audio.emit('ended'); assert.equal(p.run('position().index'),0,'Repeat all returns to the first chapter');
+  await el.audio.emit('ended');
+  el.audio.currentTime=9; await el.audio.emit('timeupdate');
+  await p.navigate('#reading');
+  assert.equal(p.run('position().index'),0,'Daily reading has its own position');
+  assert.equal(el.repeat.value,'off','Daily reading has its own repeat setting');
+  await p.close();
+  p=await player({factory:p.factory,hash:'#playlist'});
+  el=p.elements;
+  await el.audio.emit('loadedmetadata');
+  assert.equal(el.audio.currentTime,9,'Playlist playback position survives reopening');
+  assert.equal(el.repeat.value,'reading');
+  assert.equal(p.run('queue.map(c=>c.chapter).join(",")'),'3,1');
+  el.repeat.value='off'; await el.repeat.onchange();
+  await el.play.click(); await el.audio.emit('ended');
+  assert.equal(p.run('state.track'),'first','Playlist completion leaves the scheduled reading selected');
+  assert.equal(el.audio.paused,true);
+  await el.play.click(); el.clearPlaylist.click();
+  assert.equal(el.audio.paused,true,'Clearing stops playback');
+  assert.equal(p.run('queue.length'),0);
+  assert.equal(el.clearPlaylist.disabled,true);
+  await p.close();
+  console.log('Player: offline resume, reading transitions, repeat, date rollover, missing audio, joined MP3s, error recovery, and custom playlists passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -5,10 +5,15 @@ let db, config, state, records = new Map(), queue = [];
 let urls = new Map(), pending = new Map(), generation = 0, loadedKey = '', resumeAt = 0, lastSave = 0;
 let saving = Promise.resolve(), currentLoad = null;
 let joined = null, stallTimer, recovering = false, retryAvailable = true, needsReload = false, wantsPlayback = false;
+let playlistActive = false;
+const firstNewTestamentBook = Plan.canon.findIndex(([book])=>book==='Matthew');
+const playlistTrack = {label:'My playlist'};
 const maxJoinedBytes = 24 * 1024 * 1024;
-const freshState = () => ({track:config.defaultTrack || config.tracks[0].id,start:config.startDate || Plan.dateKey(),positions:{},speed:1,repeat:'off'});
-const track = () => config.tracks.find(t=>t.id===state.track);
-const position = () => state.positions[state.track] ||= {day:0,index:0,seconds:0,date:Plan.dateKey()};
+const freshState = () => ({track:config.defaultTrack || config.tracks[0].id,start:config.startDate || Plan.dateKey(),positions:{},speed:1,repeat:'off',playlist:[],playlistPosition:{index:0,seconds:0},playlistRepeat:'off'});
+const track = () => playlistActive ? playlistTrack : config.tracks.find(t=>t.id===state.track);
+const position = () => playlistActive ? state.playlistPosition : (state.positions[state.track] ||= {day:0,index:0,seconds:0,date:Plan.dateKey()});
+const repeatMode = () => playlistActive ? state.playlistRepeat : state.repeat;
+const playbackLabel = action => `${action} ${playlistActive ? 'playlist' : 'reading'}`;
 function report(error) { $('message').textContent = error.message || String(error); }
 function save() {
   if (!db || !state) return Promise.resolve();
@@ -25,6 +30,7 @@ function unload() {
   urls.clear(); pending.clear();
 }
 function syncCalendar() {
+  if(playlistActive) return;
   const t=track(), p=position(), today=Plan.dateKey();
   if(t.advance!=='completion' || t.type==='monthly') {
     const day=Plan.calendarDay(state.start,today);
@@ -35,24 +41,35 @@ function syncCalendar() {
 }
 function render() {
   const t=track(), p=position();
-  queue=Library.reading(t,p.day);
+  queue=playlistActive ? state.playlist : Library.reading(t,p.day);
   if(p.index>=queue.length) { p.index=0; p.seconds=0; loadedKey=''; }
-  $('appTitle').textContent=config.title;
-  document.title=`${config.title} · Offline`;
-  $('tracks').replaceChildren(...config.tracks.map(t=>{
+  $('appTitle').textContent=playlistActive ? t.label : config.title;
+  document.title=`${$('appTitle').textContent} · Offline`;
+  $('playlistEditor').hidden=!playlistActive;
+  for(const id of ['readingIntro','tracks','scheduleSettings']) $(id).hidden=playlistActive;
+  const activePage=playlistActive ? 'playlistPage' : 'readingPage';
+  const otherPage=playlistActive ? 'readingPage' : 'playlistPage';
+  $(activePage).setAttribute('aria-current','page'); $(otherPage).removeAttribute('aria-current');
+  if(!playlistActive) $('tracks').replaceChildren(...config.tracks.map(t=>{
     const button=document.createElement('button'); button.textContent=t.label;
     button.setAttribute('aria-pressed',String(t.id===state.track));
     button.onclick=()=>switchTrack(t.id); return button;
   }));
-  $('dayLabel').textContent=t.type==='monthly' ? `MONTHLY READING · ${Plan.dateKey()}` : `READING ${t.type==='sequential'?p.day%t.days+1:p.day+1}`;
-  const groups=[];
-  for(const c of queue) {
-    const last=groups.at(-1);
-    if(last && last.book===c.book && c.chapter===last.end+1) last.end=c.chapter;
-    else groups.push({book:c.book,start:c.chapter,end:c.chapter});
+  if(playlistActive){
+    $('dayLabel').textContent='';
+    $('readingTitle').textContent=queue.length ? `${queue.length} chapter${queue.length===1?'':'s'} selected` : 'Your playlist is empty';
+    $('planNote').textContent=queue.length ? '' : 'Choose chapters above to add them to your playlist.';
+  } else {
+    $('dayLabel').textContent=t.type==='monthly' ? `MONTHLY READING · ${Plan.dateKey()}` : `READING ${t.type==='sequential'?p.day%t.days+1:p.day+1}`;
+    const groups=[];
+    for(const c of queue) {
+      const last=groups.at(-1);
+      if(last && last.book===c.book && c.chapter===last.end+1) last.end=c.chapter;
+      else groups.push({book:c.book,start:c.chapter,end:c.chapter});
+    }
+    $('readingTitle').textContent=groups.map(g=>`${g.book} ${g.start}${g.end===g.start?'':'–'+g.end}`).join(' · ') || 'No chapters scheduled today';
+    $('planNote').textContent=t.type==='monthly' ? 'Every selected book each month. Daily portions adjust to the month’s length.' : t.advance==='completion' ? 'Your next reading waits until you finish this one.' : 'Today’s portion, selected from your plan start date.';
   }
-  $('readingTitle').textContent=groups.map(g=>`${g.book} ${g.start}${g.end===g.start?'':'–'+g.end}`).join(' · ') || 'No chapters scheduled today';
-  $('planNote').textContent=t.type==='monthly' ? 'Every selected book each month. Daily portions adjust to the month’s length.' : t.advance==='completion' ? 'Your next reading waits until you finish this one.' : 'Today’s portion, selected from your plan start date.';
   $('queue').replaceChildren(...queue.map((c,index)=>{
     const li=document.createElement('li'), button=document.createElement('button'), name=document.createElement('span'), status=document.createElement('small');
     name.textContent=`${c.book} ${c.chapter}`;
@@ -69,9 +86,68 @@ function render() {
   const current=queue[p.index];
   $('now').textContent=current ? `${current.book} ${current.chapter}` : 'Ready when you are.';
   $('message').textContent=missing.length ? `${missing.length} recording${missing.length===1?'':'s'} needed. Import them below. Available chapters can be played individually.` : '';
-  $('play').textContent=audio.paused ? 'Play my reading' : 'Pause reading';
-  $('repeat').value=state.repeat; $('speed').value=String(state.speed); $('start').value=state.start;
+  $('play').textContent=audio.paused ? (playlistActive ? 'Play playlist' : 'Play my reading') : playbackLabel('Pause');
+  $('repeat').value=repeatMode(); $('speed').value=String(state.speed); $('start').value=state.start;
   audio.playbackRate=state.speed; applyLoop();
+}
+function updatePlaylist(items) {
+  capturePosition();
+  const p=position(), current=queue[p.index];
+  const index=items.indexOf(current);
+  unload();
+  state.playlist=items;
+  state.playlistPosition={index:Math.max(0,index),seconds:index<0 ? 0 : p.seconds};
+  $('clearPlaylist').disabled=!items.length;
+  save(); render();
+}
+function renderChapterPicker() {
+  const book=$('playlistBook').value;
+  const count=Plan.canon.find(([name])=>name===book)[1];
+  const list=$('playlistChapters');
+  list.setAttribute('aria-label',`${book} chapters`);
+  list.scrollTop=0;
+  const buttons=Array.from({length:count},(_,index)=>{
+    const chapter=index+1, button=document.createElement('button');
+    const matches=c=>c.book===book && c.chapter===chapter;
+    button.textContent=String(chapter);
+    button.setAttribute('aria-label',`${book} ${chapter}`);
+    button.setAttribute('aria-pressed',String(state.playlist.some(matches)));
+    button.onclick=()=>{
+      const selected=state.playlist.some(matches);
+      updatePlaylist(selected ? state.playlist.filter(c=>!matches(c)) : [...state.playlist,{book,chapter}]);
+      button.setAttribute('aria-pressed',String(!selected));
+    };
+    return button;
+  });
+  list.replaceChildren(...buttons);
+}
+function selectTestament(isNew) {
+  const books=isNew ? Plan.canon.slice(firstNewTestamentBook) : Plan.canon.slice(0,firstNewTestamentBook);
+  $('oldTestament').setAttribute('aria-pressed',String(!isNew));
+  $('newTestament').setAttribute('aria-pressed',String(isNew));
+  const bookSelect=$('playlistBook');
+  bookSelect.replaceChildren(...books.map(([book])=>{
+    const option=document.createElement('option');
+    option.value=option.textContent=book;
+    return option;
+  }));
+  bookSelect.value=books[0][0];
+  renderChapterPicker();
+}
+async function pageChanged() {
+  const open=window.location.hash==='#playlist';
+  if(!state || open===playlistActive) return;
+  capturePosition(); unload();
+  playlistActive=open;
+  if(open){
+    if(!$('playlistBook').value) selectTestament(false);
+    $('clearPlaylist').disabled=!state.playlist.length;
+  }
+  syncCalendar(); save(); render();
+  const item=queue[position().index];
+  if(item && records.has(Library.key(item.book,item.chapter))) {
+    try{await loadCurrent();}catch(error){report(error);}
+  }
 }
 async function recordingData(id) {
   const record=await Library.get(db,'audio',id);
@@ -111,7 +187,7 @@ function updateMediaMetadata() {
   }
 }
 function applyLoop() {
-  audio.loop=joined ? state.repeat==='reading' : state.repeat==='chapter';
+  audio.loop=joined ? repeatMode()==='reading' : repeatMode()==='chapter';
 }
 function capturePosition() {
   if(!loadedKey || resumeAt || !Number.isFinite(audio.currentTime)) return;
@@ -160,11 +236,15 @@ async function loadCurrentOnce(single) {
   if(loadedKey===id) return true;
   const token=generation;
   let reading;
-  if(!single && state.repeat!=='chapter' && queue.length>1){
+  if(!single && repeatMode()!=='chapter' && queue.length>1){
     reading=await joinReading(token).catch(()=>null);
     if(token!==generation){
       if(reading) URL.revokeObjectURL(reading.url);
       return false;
+    }
+    if(reading && repeatMode()==='chapter'){
+      URL.revokeObjectURL(reading.url);
+      reading=null;
     }
   }
   const url=reading?.url || await urlFor(item,token);
@@ -194,7 +274,7 @@ async function play(single=false) {
   } catch(error) { report(Error(`Playback paused. Tap the audio player’s Play button to continue. ${error.message}`)); }
 }
 async function choose(index, start=false, single=false) {
-  if(joined && state.repeat!=='chapter'){
+  if(joined && repeatMode()!=='chapter'){
     const chapter=joined.chapters[index];
     if(audio.readyState>=1) audio.currentTime=chapter.start;
     else resumeAt=chapter.start;
@@ -296,12 +376,12 @@ audio.addEventListener('timeupdate',()=>{
 });
 audio.addEventListener('play',()=>{
   wantsPlayback=true;
-  $('play').textContent='Pause reading';
+  $('play').textContent=playbackLabel('Pause');
   if('mediaSession' in navigator) navigator.mediaSession.playbackState='playing';
 });
 audio.addEventListener('pause',()=>{
   if(!audio.paused) return;
-  $('play').textContent='Resume reading';
+  $('play').textContent=playbackLabel('Resume');
   if(!audio.error && !audio.ended) wantsPlayback=false;
   clearTimeout(stallTimer);
   capturePosition();
@@ -321,6 +401,7 @@ audio.addEventListener('stalled',checkStall);
 audio.addEventListener('playing',()=>clearTimeout(stallTimer));
 audio.addEventListener('ended',async()=>{
   try {
+    if(!loadedKey) return;
     clearTimeout(stallTimer);
     if(joined && audio.currentTime+0.5<joined.duration){
       await recoverPlayback();
@@ -328,9 +409,14 @@ audio.addEventListener('ended',async()=>{
     }
     if(joined) capturePosition();
     const p=position();
-    if(state.repeat==='chapter'){audio.currentTime=0; await play();return;}
+    if(repeatMode()==='chapter'){audio.currentTime=0; await play();return;}
     if(p.index<queue.length-1){await choose(p.index+1,true,true);return;}
-    if(state.repeat==='reading'){await choose(0,true);return;}
+    if(repeatMode()==='reading'){await choose(0,true);return;}
+    if(playlistActive){
+      unload(); p.index=0; p.seconds=0; save(); render();
+      $('message').textContent='Playlist complete.';
+      return;
+    }
     if(track().advance==='completion' && track().type!=='monthly') p.day++;
     p.index=0;p.seconds=0;
     const next=config.tracks[config.tracks.findIndex(t=>t.id===state.track)+1];
@@ -345,15 +431,19 @@ function pausePlayback() {
   audio.pause();
 }
 $('play').onclick=()=>audio.paused?play():pausePlayback();
+$('oldTestament').onclick=()=>selectTestament(false);
+$('newTestament').onclick=()=>selectTestament(true);
+$('playlistBook').onchange=renderChapterPicker;
+$('clearPlaylist').onclick=()=>{updatePlaylist([]); renderChapterPicker();};
 $('previous').onclick=()=>{if(position().index>0) choose(position().index-1,true);};
 $('next').onclick=()=>{if(position().index<queue.length-1) choose(position().index+1,true);};
 $('speed').onchange=()=>{state.speed=Number($('speed').value); audio.playbackRate=state.speed;save();};
 $('repeat').onchange=async()=>{
   capturePosition();
   const wasPlaying=!audio.paused;
-  state.repeat=$('repeat').value;
+  state[playlistActive ? 'playlistRepeat' : 'repeat']=$('repeat').value;
   applyLoop(); save();
-  if(joined && state.repeat==='chapter'){
+  if(joined && repeatMode()==='chapter'){
     unload();
     if(wasPlaying) await play();
     else try{await loadCurrent();}catch(error){report(error);}
@@ -383,12 +473,14 @@ $('configFile').onchange=async()=>{
     if(!confirm('Use this config and reset reading positions? Your recordings stay saved.'))return;
     await saving;
     await Library.put(db,'settings',next,'config');
-    unload();config=next;state=freshState();syncCalendar();await save();render();
+    const {playlist,playlistPosition,playlistRepeat}=state;
+    unload();config=next;state={...freshState(),playlist,playlistPosition,playlistRepeat};syncCalendar();await save();render();
     $('configStatus').textContent='Config saved. Recordings remain on this phone.';
   }catch(error){$('configStatus').textContent=`Config not imported: ${error.message}`;}
   finally{$('configFile').value='';}
 };
 window.addEventListener('pagehide',()=>{capturePosition();save();});
+window.addEventListener('hashchange',pageChanged);
 document.addEventListener('visibilitychange',()=>{
   if(!state)return;
   if(document.hidden){capturePosition();save();}
@@ -413,6 +505,17 @@ async function init() {
     }
     if(![0.75,1,1.25,1.5].includes(state.speed))state.speed=1;
     if(!['off','chapter','reading'].includes(state.repeat))state.repeat='off';
+    const seen=new Set();
+    state.playlist=(Array.isArray(saved?.playlist) ? saved.playlist : []).filter(item=>{
+      if(!Library.validChapter(item?.book,item?.chapter)) return false;
+      const id=Library.key(item.book,item.chapter);
+      if(seen.has(id)) return false;
+      seen.add(id); return true;
+    });
+    const p=saved?.playlistPosition;
+    state.playlistPosition=p && Number.isInteger(p.index) && p.index>=0 && p.index<state.playlist.length && Number.isFinite(p.seconds) && p.seconds>=0 ? p : {index:0,seconds:0};
+    state.playlistRepeat=['chapter','reading'].includes(saved?.playlistRepeat) ? saved.playlistRepeat : 'off';
+    await pageChanged();
     syncCalendar(); await save(); await refreshLibrary(true);
     await setupOffline();
     // Prepare the current and following chapters before the user taps Play.
